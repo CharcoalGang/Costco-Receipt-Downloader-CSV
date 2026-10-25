@@ -1,80 +1,80 @@
 // ==========================================
-// PART 1: THE FETCHER
+// PART 1: THE FETCHER (Modern fetch API)
 // ==========================================
 async function listReceipts(startDate, endDate) {
-    return await new Promise(function (resolve, reject) {
-        var xhr = new XMLHttpRequest();
-        xhr.responseType = 'json';
-        xhr.open('POST', 'https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql');
-        xhr.setRequestHeader("Access-Control-Allow-Origin", "*");
-        xhr.setRequestHeader('Content-Type', 'application/json-patch+json');
-        xhr.setRequestHeader('Costco.Env', 'ecom');
-        xhr.setRequestHeader('Costco.Service', 'restOrders');
-        xhr.setRequestHeader('Costco-X-Wcs-Clientid', localStorage.getItem('clientID'));
-        xhr.setRequestHeader('Client-Identifier', '481b1aec-aa3b-454b-b81b-48187e28f205');
-        xhr.setRequestHeader('Costco-X-Authorization', 'Bearer ' + localStorage.getItem('idToken'));
-        
-        const listReceiptsQuery = {
-            "query": `
-                query receipts($startDate: String!, $endDate: String!) {
-                  receiptsWithCounts(startDate: $startDate, endDate: $endDate) {
-                    receipts {
-                        warehouseName
-                        documentType
-                        transactionDateTime
-                        transactionDate
-                        companyNumber
-                        warehouseNumber
-                        operatorNumber
-                        transactionNumber
-                        transactionBarcode
-                        total
-                        totalItemCount
-                        subTotal
-                        taxes
-                        itemArray {
-                            itemNumber
-                            itemDescription01
-                            itemDescription02
-                            itemIdentifier
-                            unit
-                            amount
-                            taxFlag
-                        }
-                        tenderArray {
-                            tenderTypeCode
-                            tenderDescription
-                            amountTender
-                        }
-                        instantSavings
-                        membershipNumber
-                    }
-                  }
-                }`.replace(/\s+/g,' '),
-            "variables": {
-                "startDate": startDate,
-                "endDate": endDate
+  const clientID = localStorage.getItem('clientID');
+  const idToken = localStorage.getItem('idToken');
+
+  if (!clientID || !idToken) {
+    throw new Error("AUTH_MISSING: Missing Costco login tokens in localStorage. Make sure you are logged into https://www.costco.com/OrderStatusCmd.");
+  }
+
+  const listReceiptsQuery = {
+    query: `
+      query receipts($startDate: String!, $endDate: String!) {
+        receiptsWithCounts(startDate: $startDate, endDate: $endDate) {
+          receipts {
+            warehouseName
+            documentType
+            transactionDateTime
+            transactionDate
+            companyNumber
+            warehouseNumber
+            operatorNumber
+            transactionNumber
+            transactionBarcode
+            total
+            totalItemCount
+            subTotal
+            taxes
+            itemArray {
+              itemNumber
+              itemDescription01
+              itemDescription02
+              itemIdentifier
+              unit
+              amount
+              taxFlag
             }
-        };
-        xhr.onload = async function() {
-            if (xhr.status === 200) {
-                if (xhr.response.data && xhr.response.data.receiptsWithCounts) {
-                    resolve(xhr.response.data.receiptsWithCounts.receipts);
-                } else {
-                    console.log("Structure mismatch, trying standard receipts...");
-                    resolve(xhr.response.data.receipts || []);
-                }
-            } else {
-                console.error("Costco API Error:", xhr.status);
-                reject(xhr.status);
+            tenderArray {
+              tenderTypeCode
+              tenderDescription
+              amountTender
             }
-        };
-        xhr.send(JSON.stringify(listReceiptsQuery));
-    });
+            instantSavings
+            membershipNumber
+          }
+        }
+      }`.replace(/\s+/g, ' '),
+    variables: { startDate, endDate }
+  };
+
+  const response = await fetch('https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json-patch+json',
+      'Costco.Env': 'ecom',
+      'Costco.Service': 'restOrders',
+      'Costco-X-Wcs-Clientid': clientID,
+      'Client-Identifier': '481b1aec-aa3b-454b-b81b-48187e28f205',
+      'Costco-X-Authorization': `Bearer ${idToken}`
+    },
+    body: JSON.stringify(listReceiptsQuery)
+  });
+
+  if (!response.ok) {
+    throw new Error(`Costco API returned HTTP ${response.status} (${response.statusText})`);
+  }
+
+  const json = await response.json();
+  if (json.data && json.data.receiptsWithCounts) {
+    return json.data.receiptsWithCounts.receipts || [];
+  }
+  return json.data?.receipts || [];
 }
 
 // ==========================================
-// PART 2: THE PROCESSOR (Updated Formatting)
+// PART 2: THE PROCESSOR
 // ==========================================
 class CostcoReceiptConverter {
   constructor() {
@@ -90,17 +90,36 @@ class CostcoReceiptConverter {
     ];
   }
 
-  formatDate(dateString) {
-    if (!dateString) return '';
-    try {
-      const date = new Date(dateString);
-      return date.toISOString().split('T')[0];
-    } catch (error) { return ''; }
+  // Timezone-safe parsing to avoid month/day rollbacks in local time zones
+  parseDateDetails(rawDateString) {
+    if (!rawDateString) return { dateStr: '', month: '', year: '' };
+    
+    const baseDate = rawDateString.split('T')[0];
+    const parts = baseDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    
+    if (parts) {
+      const year = parseInt(parts[1], 10);
+      const monthIdx = parseInt(parts[2], 10) - 1;
+      const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      return {
+        dateStr: baseDate,
+        month: monthNames[monthIdx] || '',
+        year: year
+      };
+    }
+
+    const fallbackDate = new Date(rawDateString);
+    if (isNaN(fallbackDate.getTime())) return { dateStr: '', month: '', year: '' };
+    return {
+      dateStr: fallbackDate.toISOString().split('T')[0],
+      month: fallbackDate.toLocaleString('en-US', { month: 'short' }),
+      year: fallbackDate.getFullYear()
+    };
   }
 
   formatWarehouseInfo(warehouseNumber, warehouseName) {
     if (warehouseName && warehouseNumber) return `${warehouseName} (#${warehouseNumber})`;
-    return warehouseName || `Warehouse #${warehouseNumber}` || 'Unknown';
+    return warehouseName || (warehouseNumber ? `Warehouse #${warehouseNumber}` : 'Unknown');
   }
 
   extractWeight(description) {
@@ -115,19 +134,20 @@ class CostcoReceiptConverter {
     return code === 'F' || code === 'H';
   }
 
-  calculateUnitPrice(amount, quantity) {
+  calculateUnitPrice(amount, quantity, isGas = false) {
     const amt = parseFloat(amount) || 0;
     const qty = parseFloat(quantity) || 1;
-    return qty > 0 ? (amt / qty) : 0;
+    if (qty <= 0) return 0;
+    const price = amt / qty;
+    return isGas ? parseFloat(price.toFixed(3)) : parseFloat(price.toFixed(2));
   }
 
   generateHash(str) {
     let hash = 0;
-    if (str.length === 0) return hash.toString(16);
+    if (!str || str.length === 0) return '0';
     for (let i = 0; i < str.length; i++) {
-      const char = str.charCodeAt(i);
-      hash = ((hash << 5) - hash) + char;
-      hash = hash & hash;
+      hash = ((hash << 5) - hash) + str.charCodeAt(i);
+      hash |= 0;
     }
     return Math.abs(hash).toString(16);
   }
@@ -140,7 +160,7 @@ class CostcoReceiptConverter {
       const referencedItemNumber = slashPattern[1];
       for (let i = previousItems.length - 1; i >= 0; i--) {
         if (previousItems[i].itemNumber === referencedItemNumber) {
-          let adjustmentType = item.amount < 0 ? 'instant_savings' : (description.toLowerCase().includes('crv') ? 'crv_tax' : 'surcharge');
+          const adjustmentType = item.amount < 0 ? 'instant_savings' : (description.toLowerCase().includes('crv') ? 'crv_tax' : 'surcharge');
           return {
             targetIndex: i,
             adjustmentType: adjustmentType,
@@ -155,63 +175,55 @@ class CostcoReceiptConverter {
 
   parseWarehouseReceipt(receipts) {
     const rows = [];
-    receipts.forEach((receipt, receiptIndex) => {
+    receipts.forEach((receipt) => {
       const items = receipt.itemArray || [];
-      const taxes = receipt.taxes || 0;
+      const taxes = typeof receipt.taxes === 'number' ? receipt.taxes : 0;
       const tenders = receipt.tenderArray || [];
-      const taxTotal = (typeof taxes === 'number') ? taxes : 0;
       
       const paymentMethods = tenders
-        .map(tender => `${tender.tenderDescription || tender.tenderTypeCode}:${tender.amountTender || 0}`)
+        .map(t => `${t.tenderDescription || t.tenderTypeCode}:${t.amountTender || 0}`)
         .join(';');
 
       const warehouseInfo = this.formatWarehouseInfo(receipt.warehouseNumber, receipt.warehouseName);
       
-      // Receipt Level Gas Check
-      let isGasReceipt = false;
-      let warehouseNameLower = (receipt.warehouseName || "").toLowerCase();
-      if (receipt.documentType === "Gas Station" || warehouseNameLower.includes("gas") || warehouseNameLower.includes("fuel")) {
-          isGasReceipt = true;
-      }
+      const warehouseNameLower = (receipt.warehouseName || "").toLowerCase();
+      const isGasReceipt = receipt.documentType === "Gas Station" || 
+                           warehouseNameLower.includes("gas") || 
+                           warehouseNameLower.includes("fuel");
 
-      // PREPARE DATE FOR FX LOGIC
-      let transDateObj = new Date(receipt.transactionDateTime || receipt.transactionDate);
-      let fx_month_val = transDateObj.toLocaleString('en-US', { month: 'short' }); 
-      let fx_year_val = transDateObj.getFullYear(); 
-
+      const dateMeta = this.parseDateDetails(receipt.transactionDateTime || receipt.transactionDate);
       const processedRows = [];
 
       items.forEach((item, itemIndex) => {
-        // Adjustments Logic
         const adjustmentInfo = this.isAdjustmentItem(item, items.slice(0, itemIndex));
         if (adjustmentInfo) {
-          if (!processedRows[adjustmentInfo.targetIndex]) processedRows[adjustmentInfo.targetIndex] = { adjustments: [] };
-          else if (!processedRows[adjustmentInfo.targetIndex].adjustments) processedRows[adjustmentInfo.targetIndex].adjustments = [];
+          if (!processedRows[adjustmentInfo.targetIndex]) {
+            processedRows[adjustmentInfo.targetIndex] = { adjustments: [] };
+          } else if (!processedRows[adjustmentInfo.targetIndex].adjustments) {
+            processedRows[adjustmentInfo.targetIndex].adjustments = [];
+          }
           processedRows[adjustmentInfo.targetIndex].adjustments.push(adjustmentInfo);
           return;
         }
 
-        // Item Level Gas Check
-        let rowIsGas = isGasReceipt;
-        let itemName = item.itemDescription01 || "";
-        if (itemName.toLowerCase().includes("regular gas") || itemName.toLowerCase().includes("premium gas")) {
-            rowIsGas = true;
-        }
+        const itemName = item.itemDescription01 || "";
+        const rowIsGas = isGasReceipt || 
+                         itemName.toLowerCase().includes("regular gas") || 
+                         itemName.toLowerCase().includes("premium gas");
 
         const finalQuantity = item.unit || 1;
         const finalDesc = itemName || (rowIsGas ? 'FUEL' : '');
-        const lineTotal = item.amount || 0;
+        const lineTotal = parseFloat((item.amount || 0).toFixed(2));
 
-        // FX LOGIC IMPLEMENTATION
-        let fx_cd = (lineTotal <= 0) ? "Credit" : "Debit";
-        let fx_desc_val = finalDesc ? finalDesc : (item.itemDescription02 || "");
-        let fx_show_val = (lineTotal !== 0) ? "YES" : "No";
+        const fxCreditDebit = lineTotal <= 0 ? "Credit" : "Debit";
+        const fxDesc = finalDesc || item.itemDescription02 || "";
+        const fxShow = lineTotal !== 0 ? "YES" : "No";
 
         const row = {
-          order_number: receipt.transactionBarcode || receipt.transactionNumber,
-          receipt_id: receipt.transactionNumber,
+          order_number: receipt.transactionBarcode || receipt.transactionNumber || '',
+          receipt_id: receipt.transactionNumber || '',
           receipt_type: rowIsGas ? 'gas_station' : 'warehouse',
-          transaction_date: this.formatDate(receipt.transactionDateTime || receipt.transactionDate),
+          transaction_date: dateMeta.dateStr,
           warehouse_info: warehouseInfo,
           item_sku: item.itemNumber || '',
           item_name: finalDesc,
@@ -220,7 +232,7 @@ class CostcoReceiptConverter {
           item_weight: this.extractWeight(item.itemDescription02),
           full_item_image: '',
           quantity: finalQuantity,
-          unit_price: this.calculateUnitPrice(item.amount, finalQuantity),
+          unit_price: this.calculateUnitPrice(lineTotal, finalQuantity, rowIsGas),
           line_total: lineTotal,
           department_id: rowIsGas ? '53' : '', 
           tax_flag: item.taxFlag || 'N',
@@ -230,7 +242,7 @@ class CostcoReceiptConverter {
           discount_amount: 0,
           shop_card_applied: 0,
           coupon_applied: 0,
-          tax_total: taxTotal,
+          tax_total: taxes,
           shipping_handling: 0,
           delivery_fees: 0,
           surcharges: 0,
@@ -239,113 +251,124 @@ class CostcoReceiptConverter {
           payment_methods: paymentMethods,
           raw_receipt_hash: this.generateHash(JSON.stringify(receipt)),
           
-          // FX COLUMNS
-          'FX Month': fx_month_val,
-          'FX Year': fx_year_val,
-          'FX Credit / Debit': fx_cd,
-          'FX Description': fx_desc_val,
-          'FX Show': fx_show_val,
-          'FX Total With Savings': 0 // Placeholder
+          'FX Month': dateMeta.month,
+          'FX Year': dateMeta.year,
+          'FX Credit / Debit': fxCreditDebit,
+          'FX Description': fxDesc,
+          'FX Show': fxShow,
+          'FX Total With Savings': lineTotal
         };
+
         processedRows[itemIndex] = { row: row, adjustments: [] };
       });
 
-      // Apply Adjustments (combine rows) & Finalize FX Calculations
-      processedRows.forEach((processedItem) => {
-        if (processedItem && processedItem.row) {
-          let itemInstantSavings = 0;
-          let itemSurcharges = 0;
-          let surchargeReasons = [];
-          
-          if (processedItem.adjustments && processedItem.adjustments.length > 0) {
-            processedItem.adjustments.forEach(adj => {
-              if (adj.adjustmentType === 'instant_savings') itemInstantSavings += adj.adjustmentAmount;
-              else {
-                itemSurcharges += adj.adjustmentAmount;
-                if (adj.reason) surchargeReasons.push(adj.reason);
-              }
-            });
-          }
-          
-          processedItem.row.instant_savings = itemInstantSavings;
-          processedItem.row.surcharges = itemSurcharges;
-          processedItem.row.surcharge_reason = surchargeReasons.join('; ');
+      // Apply combined adjustments and finalize line totals
+      processedRows.forEach((entry) => {
+        if (!entry || !entry.row) return;
 
-          // NEW LOGIC: Round to 2 decimals and store as Number
-          let safeLineTotal = parseFloat(processedItem.row.line_total || 0);
-          let netTotal = safeLineTotal - itemInstantSavings;
-          
-          // toFixed(2) converts to string "10.50", parseFloat converts back to number 10.5
-          processedItem.row['FX Total With Savings'] = parseFloat(netTotal.toFixed(2));
-
-          rows.push(processedItem.row);
+        let itemInstantSavings = 0;
+        let itemSurcharges = 0;
+        const surchargeReasons = [];
+        
+        if (entry.adjustments && entry.adjustments.length > 0) {
+          entry.adjustments.forEach(adj => {
+            if (adj.adjustmentType === 'instant_savings') {
+              itemInstantSavings += adj.adjustmentAmount;
+            } else {
+              itemSurcharges += adj.adjustmentAmount;
+              if (adj.reason) surchargeReasons.push(adj.reason);
+            }
+          });
         }
+        
+        entry.row.instant_savings = parseFloat(itemInstantSavings.toFixed(2));
+        entry.row.surcharges = parseFloat(itemSurcharges.toFixed(2));
+        entry.row.surcharge_reason = surchargeReasons.join('; ');
+
+        const netWithSavings = entry.row.line_total - itemInstantSavings;
+        entry.row['FX Total With Savings'] = parseFloat(netWithSavings.toFixed(2));
+
+        rows.push(entry.row);
       });
     });
+
     return rows;
   }
 
   arrayToCSV(data) {
     if (!data || data.length === 0) return this.csvHeaders.join(',');
     const csvRows = [this.csvHeaders.join(',')];
+
     data.forEach(row => {
-      const csvRow = this.csvHeaders.map(header => {
-        let value = row[header];
-        if (value === null || value === undefined) value = '';
-        value = value.toString();
-        if (value.includes(',') || value.includes('"') || value.includes('\n')) {
-          value = `"${value.replace(/"/g, '""')}"`;
+      const line = this.csvHeaders.map(header => {
+        let val = row[header];
+        if (val === null || val === undefined) val = '';
+        val = val.toString();
+        if (val.includes(',') || val.includes('"') || val.includes('\n') || val.includes('\r')) {
+          val = `"${val.replace(/"/g, '""')}"`;
         }
-        return value;
+        return val;
       });
-      csvRows.push(csvRow.join(','));
+      csvRows.push(line.join(','));
     });
-    return csvRows.join('\n');
+
+    return csvRows.join('\r\n');
   }
 }
 
 // ==========================================
-// PART 3: THE BRIDGE (Interactive)
+// PART 3: THE RUNNER (Safe Blob & DOM Cleanup)
 // ==========================================
 async function downloadFullCsv() {
-    
-    var today = new Date();
-    var defaultEnd = today.toLocaleDateString('en-US', {year: "numeric", month: "2-digit", day: "2-digit"});
-    var defaultStart = '01/01/2023';
+  const token = localStorage.getItem('idToken');
+  const client = localStorage.getItem('clientID');
 
-    var startDateStr = prompt("Enter Start Date (MM/DD/YYYY):", defaultStart);
-    if (!startDateStr) {
-        console.log("Cancelled by user.");
-        return; 
-    }
+  if (!token || !client) {
+    alert("⚠️ Missing Costco Authentication.\n\nPlease log in to Costco and ensure you are on the Orders page:\nhttps://www.costco.com/OrderStatusCmd");
+    return;
+  }
 
-    var endDateStr = prompt("Enter End Date (MM/DD/YYYY):", defaultEnd);
-    if (!endDateStr) {
-        console.log("Cancelled by user.");
-        return;
-    }
-    
-    console.log(`Fetching receipts (including GAS) from ${startDateStr} to ${endDateStr}...`);
-    
-    try {
-        var rawReceipts = await listReceipts(startDateStr, endDateStr);
-        console.log(`Fetched ${rawReceipts.length} total receipts. Processing...`);
+  const today = new Date();
+  const defaultEnd = today.toLocaleDateString('en-US', { year: "numeric", month: "2-digit", day: "2-digit" });
+  const defaultStart = '01/01/2023';
 
-        const converter = new CostcoReceiptConverter();
-        const csvContent = converter.arrayToCSV(converter.parseWarehouseReceipt(rawReceipts));
+  const startDateStr = prompt("Enter Start Date (MM/DD/YYYY):", defaultStart);
+  if (!startDateStr) return;
 
-        var a = document.createElement('a');
-        a.download = `costco-export-FX-${startDateStr.replace(/\//g,'-')}-to-${endDateStr.replace(/\//g,'-')}.csv`
-        a.href = window.URL.createObjectURL(new Blob([csvContent], {type: 'text/csv'}));
-        a.target = '_blank';
-        document.body.appendChild(a);
-        a.click();
-        console.log("Download complete.");
-        
-    } catch (e) {
-        console.error(e);
-        console.log("Error. Please refresh the page and try again.");
-    }
+  const endDateStr = prompt("Enter End Date (MM/DD/YYYY):", defaultEnd);
+  if (!endDateStr) return;
+
+  console.log(`Fetching receipts from ${startDateStr} to ${endDateStr}...`);
+  
+  try {
+    const rawReceipts = await listReceipts(startDateStr, endDateStr);
+    console.log(`Fetched ${rawReceipts.length} total receipts. Processing rows...`);
+
+    const converter = new CostcoReceiptConverter();
+    const csvContent = converter.arrayToCSV(converter.parseWarehouseReceipt(rawReceipts));
+
+    // Prepend UTF-8 BOM so Excel opens special characters and symbols cleanly
+    const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = window.URL.createObjectURL(blob);
+
+    const a = document.createElement('a');
+    a.style.display = 'none';
+    a.href = url;
+    a.download = `costco-export-FX-${startDateStr.replace(/\//g, '-')}-to-${endDateStr.replace(/\//g, '-')}.csv`;
+
+    document.body.appendChild(a);
+    a.click();
+
+    setTimeout(() => {
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+    }, 100);
+
+    console.log("Download complete and memory cleaned.");
+  } catch (err) {
+    console.error("Export Error:", err);
+    alert(`Export Failed: ${err.message || err}`);
+  }
 }
 
 await downloadFullCsv();

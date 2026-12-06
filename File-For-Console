@@ -74,7 +74,7 @@ async function listReceipts(startDate, endDate) {
 }
 
 // ==========================================
-// PART 2: THE PROCESSOR (Optimized & Precision-Safe)
+// PART 2: THE PROCESSOR (V3 — Multi-Tab Accounting Engine)
 // ==========================================
 class CostcoReceiptConverter {
   constructor() {
@@ -86,42 +86,58 @@ class CostcoReceiptConverter {
       'shop_card_applied', 'coupon_applied', 'tax_total', 'shipping_handling', 
       'delivery_fees', 'surcharges', 'surcharge_reason', 'final_total', 
       'payment_methods', 'raw_receipt_hash',
-      'FX Month', 'FX Year', 'FX Credit / Debit', 'FX Description', 'FX Show', 'FX Total With Savings'
+      'FX Month', 'FX Year', 'FX Year-Month', 'FX Day of Week',
+      'FX Credit / Debit', 'FX Transaction Type', 'FX Description', 'FX Show',
+      'FX Unit Type', 'FX Net Quantity', 'FX Return Amount', 'FX Trip Counter',
+      'FX Total With Savings'
     ];
     this.monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    this.daysOfWeek = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   }
 
-  // Pure string-based parsing: eliminates any timezone rollback risk across all standard formats
+  // Pure string extraction to prevent UTC-to-local timezone rollback errors
   parseDateDetails(rawDateString) {
-    if (!rawDateString) return { dateStr: '', month: '', year: '' };
+    if (!rawDateString) return { dateStr: '', month: '', year: '', yearMonth: '', dayOfWeek: '' };
     
     const baseDate = rawDateString.split('T')[0].trim();
     
-    // Check YYYY-MM-DD
+    // YYYY-MM-DD
     const isoMatch = baseDate.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
     if (isoMatch) {
       const year = parseInt(isoMatch[1], 10);
       const monthIdx = parseInt(isoMatch[2], 10) - 1;
+      const day = parseInt(isoMatch[3], 10);
+      const dayOfWeek = this.daysOfWeek[new Date(year, monthIdx, day).getDay()] || '';
+      const padMonth = String(monthIdx + 1).padStart(2, '0');
+      const padDay = String(day).padStart(2, '0');
       return {
-        dateStr: `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`,
+        dateStr: `${year}-${padMonth}-${padDay}`,
         month: this.monthNames[monthIdx] || '',
-        year: year
+        year: year,
+        yearMonth: `${year}-${padMonth}`,
+        dayOfWeek: dayOfWeek
       };
     }
 
-    // Check MM/DD/YYYY
+    // MM/DD/YYYY
     const usMatch = baseDate.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
     if (usMatch) {
       const year = parseInt(usMatch[3], 10);
       const monthIdx = parseInt(usMatch[1], 10) - 1;
+      const day = parseInt(usMatch[2], 10);
+      const dayOfWeek = this.daysOfWeek[new Date(year, monthIdx, day).getDay()] || '';
+      const padMonth = String(monthIdx + 1).padStart(2, '0');
+      const padDay = String(day).padStart(2, '0');
       return {
-        dateStr: `${usMatch[3]}-${usMatch[1].padStart(2, '0')}-${usMatch[2].padStart(2, '0')}`,
+        dateStr: `${year}-${padMonth}-${padDay}`,
         month: this.monthNames[monthIdx] || '',
-        year: year
+        year: year,
+        yearMonth: `${year}-${padMonth}`,
+        dayOfWeek: dayOfWeek
       };
     }
 
-    return { dateStr: baseDate, month: '', year: '' };
+    return { dateStr: baseDate, month: '', year: '', yearMonth: '', dayOfWeek: '' };
   }
 
   formatWarehouseInfo(warehouseNumber, warehouseName) {
@@ -135,13 +151,19 @@ class CostcoReceiptConverter {
     return weightMatch ? `${weightMatch[1]} ${weightMatch[2].toUpperCase()}` : '';
   }
 
+  determineUnitType(isGas, weightStr, description) {
+    if (isGas) return 'GALLON';
+    if (weightStr) return 'WEIGHT';
+    if (description && /(\d+(?:\.\d+)?)\s*(LB|KG|OZ|G|POUND|GRAM)/i.test(description)) return 'WEIGHT';
+    return 'EACH';
+  }
+
   getFSAEligibility(identifier) {
     if (!identifier) return null;
     const code = identifier.toUpperCase().trim();
     return code === 'F' || code === 'H';
   }
 
-  // Correctly handles positive and negative items without wiping return prices to 0
   calculateUnitPrice(amount, quantity, isGas = false) {
     const amt = Math.abs(parseFloat(amount) || 0);
     const qty = Math.abs(parseFloat(quantity) || 1);
@@ -160,7 +182,6 @@ class CostcoReceiptConverter {
     return Math.abs(hash).toString(16);
   }
 
-  // Zero-allocation scan backward; handles 4 to 8 digit SKUs and both slash orientations
   findAdjustment(items, currentIndex) {
     const item = items[currentIndex];
     if (!item || !item.itemDescription01) return null;
@@ -228,8 +249,16 @@ class CostcoReceiptConverter {
         const finalQuantity = item.unit || 1;
         const finalDesc = itemName || (rowIsGas ? 'FUEL' : '');
         const lineTotal = parseFloat((item.amount || 0).toFixed(2));
+        const itemWeight = this.extractWeight(item.itemDescription02);
 
+        // Core Accounting Logic
+        const isReturn = lineTotal < 0;
+        const rawQty = Math.abs(parseFloat(finalQuantity) || 1);
         const fxCreditDebit = lineTotal <= 0 ? "Credit" : "Debit";
+        const fxTransactionType = isReturn ? "RETURN" : "PURCHASE";
+        const fxReturnAmount = isReturn ? parseFloat(Math.abs(lineTotal).toFixed(2)) : 0;
+        const fxNetQuantity = parseFloat((isReturn ? -rawQty : rawQty).toFixed(3));
+        const fxUnitType = this.determineUnitType(rowIsGas, itemWeight, itemName);
         const fxDesc = finalDesc || item.itemDescription02 || "";
         const fxShow = lineTotal !== 0 ? "YES" : "No";
 
@@ -243,7 +272,7 @@ class CostcoReceiptConverter {
           item_name: finalDesc,
           item_actual_name: '', 
           item_description_2: item.itemDescription02 || '',
-          item_weight: this.extractWeight(item.itemDescription02),
+          item_weight: itemWeight,
           full_item_image: '',
           quantity: finalQuantity,
           unit_price: this.calculateUnitPrice(lineTotal, finalQuantity, rowIsGas),
@@ -267,15 +296,24 @@ class CostcoReceiptConverter {
           
           'FX Month': dateMeta.month,
           'FX Year': dateMeta.year,
+          'FX Year-Month': dateMeta.yearMonth,
+          'FX Day of Week': dateMeta.dayOfWeek,
           'FX Credit / Debit': fxCreditDebit,
+          'FX Transaction Type': fxTransactionType,
           'FX Description': fxDesc,
           'FX Show': fxShow,
+          'FX Unit Type': fxUnitType,
+          'FX Net Quantity': fxNetQuantity,
+          'FX Return Amount': fxReturnAmount,
+          'FX Trip Counter': 0, // Populated after adjustments
           'FX Total With Savings': lineTotal
         };
 
         processedRows[itemIndex] = { row: row, adjustments: [] };
       }
 
+      // Merge adjustments and assign FX Trip Counter to the primary row
+      let tripCounterAssigned = false;
       processedRows.forEach((entry) => {
         if (!entry || !entry.row) return;
 
@@ -300,6 +338,13 @@ class CostcoReceiptConverter {
 
         const netWithSavings = entry.row.line_total - itemInstantSavings;
         entry.row['FX Total With Savings'] = parseFloat(netWithSavings.toFixed(2));
+
+        if (!tripCounterAssigned) {
+          entry.row['FX Trip Counter'] = 1;
+          tripCounterAssigned = true;
+        } else {
+          entry.row['FX Trip Counter'] = 0;
+        }
 
         rows.push(entry.row);
       });
@@ -368,35 +413,46 @@ async function downloadFullCsv() {
     const rows = converter.parseWarehouseReceipt(rawReceipts);
     const csvContent = converter.arrayToCSV(rows);
 
-    // Compute metrics directly for immediate BI validation in DevTools
-    let totalGross = 0;
+    // Tab Reconciliation & Telemetry Metrics
+    let totalGrossPurchases = 0;
+    let totalReturnAmount = 0;
     let totalSavings = 0;
     let totalNet = 0;
-    let gasCount = 0;
-    let warehouseCount = 0;
+    let gasVisits = 0;
+    let warehouseVisits = 0;
     let fuelGallons = 0;
+    let returnCount = 0;
+    let purchaseCount = 0;
 
     rawReceipts.forEach(r => {
       const isGas = r.documentType === "Gas Station" || (r.warehouseName || "").toLowerCase().includes("gas");
-      if (isGas) gasCount++; else warehouseCount++;
+      if (isGas) gasVisits++; else warehouseVisits++;
     });
 
     rows.forEach(r => {
-      totalGross += (r.line_total || 0);
+      if (r['FX Transaction Type'] === 'RETURN') {
+        totalReturnAmount += r['FX Return Amount'];
+        returnCount++;
+      } else {
+        totalGrossPurchases += r.line_total;
+        purchaseCount++;
+      }
       totalSavings += (r.instant_savings || 0);
       totalNet += (r['FX Total With Savings'] || 0);
-      if (r.receipt_type === 'gas_station') fuelGallons += (parseFloat(r.quantity) || 0);
+      if (r['FX Unit Type'] === 'GALLON') fuelGallons += (parseFloat(r.quantity) || 0);
     });
 
     console.table({
-      "Total Receipts": { Value: rawReceipts.length },
-      "Warehouse Visits": { Value: warehouseCount },
-      "Gas Station Visits": { Value: gasCount },
-      "Total Line Items": { Value: rows.length },
+      "Total Receipts (Trips)": { Value: rawReceipts.length },
+      "Warehouse Visits": { Value: warehouseVisits },
+      "Gas Station Visits": { Value: gasVisits },
+      "Purchase Line Items": { Value: purchaseCount },
+      "Return Line Items": { Value: returnCount },
       "Total Fuel Gallons": { Value: fuelGallons.toFixed(2) },
-      "Gross Line Total": { Value: `$${totalGross.toFixed(2)}` },
+      "Gross Purchases": { Value: `$${totalGrossPurchases.toFixed(2)}` },
+      "Total Returns Refunded": { Value: `-$${totalReturnAmount.toFixed(2)}` },
       "Total Instant Savings": { Value: `-$${totalSavings.toFixed(2)}` },
-      "Net FX Total": { Value: `$${totalNet.toFixed(2)}` }
+      "Net FX Total Spend": { Value: `$${totalNet.toFixed(2)}` }
     });
 
     const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });

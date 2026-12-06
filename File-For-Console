@@ -1,12 +1,12 @@
 // ==========================================
-// PART 1: THE FETCHER (Modern fetch API)
+// PART 1: THE FETCHER (Modern fetch API + Token Check)
 // ==========================================
 async function listReceipts(startDate, endDate) {
   const clientID = localStorage.getItem('clientID');
   const idToken = localStorage.getItem('idToken');
 
   if (!clientID || !idToken) {
-    throw new Error("AUTH_MISSING: Missing Costco login tokens in localStorage. Make sure you are logged into https://www.costco.com/OrderStatusCmd.");
+    throw new Error("AUTH_MISSING: Missing login tokens in localStorage. Make sure you are logged into https://www.costco.com/OrderStatusCmd.");
   }
 
   const listReceiptsQuery = {
@@ -74,7 +74,7 @@ async function listReceipts(startDate, endDate) {
 }
 
 // ==========================================
-// PART 2: THE PROCESSOR
+// PART 2: THE PROCESSOR (Optimized & Precision-Safe)
 // ==========================================
 class CostcoReceiptConverter {
   constructor() {
@@ -88,33 +88,40 @@ class CostcoReceiptConverter {
       'payment_methods', 'raw_receipt_hash',
       'FX Month', 'FX Year', 'FX Credit / Debit', 'FX Description', 'FX Show', 'FX Total With Savings'
     ];
+    this.monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   }
 
-  // Timezone-safe parsing to avoid month/day rollbacks in local time zones
+  // Pure string-based parsing: eliminates any timezone rollback risk across all standard formats
   parseDateDetails(rawDateString) {
     if (!rawDateString) return { dateStr: '', month: '', year: '' };
     
-    const baseDate = rawDateString.split('T')[0];
-    const parts = baseDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const baseDate = rawDateString.split('T')[0].trim();
     
-    if (parts) {
-      const year = parseInt(parts[1], 10);
-      const monthIdx = parseInt(parts[2], 10) - 1;
-      const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    // Check YYYY-MM-DD
+    const isoMatch = baseDate.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (isoMatch) {
+      const year = parseInt(isoMatch[1], 10);
+      const monthIdx = parseInt(isoMatch[2], 10) - 1;
       return {
-        dateStr: baseDate,
-        month: monthNames[monthIdx] || '',
+        dateStr: `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`,
+        month: this.monthNames[monthIdx] || '',
         year: year
       };
     }
 
-    const fallbackDate = new Date(rawDateString);
-    if (isNaN(fallbackDate.getTime())) return { dateStr: '', month: '', year: '' };
-    return {
-      dateStr: fallbackDate.toISOString().split('T')[0],
-      month: fallbackDate.toLocaleString('en-US', { month: 'short' }),
-      year: fallbackDate.getFullYear()
-    };
+    // Check MM/DD/YYYY
+    const usMatch = baseDate.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (usMatch) {
+      const year = parseInt(usMatch[3], 10);
+      const monthIdx = parseInt(usMatch[1], 10) - 1;
+      return {
+        dateStr: `${usMatch[3]}-${usMatch[1].padStart(2, '0')}-${usMatch[2].padStart(2, '0')}`,
+        month: this.monthNames[monthIdx] || '',
+        year: year
+      };
+    }
+
+    return { dateStr: baseDate, month: '', year: '' };
   }
 
   formatWarehouseInfo(warehouseNumber, warehouseName) {
@@ -134,10 +141,11 @@ class CostcoReceiptConverter {
     return code === 'F' || code === 'H';
   }
 
+  // Correctly handles positive and negative items without wiping return prices to 0
   calculateUnitPrice(amount, quantity, isGas = false) {
-    const amt = parseFloat(amount) || 0;
-    const qty = parseFloat(quantity) || 1;
-    if (qty <= 0) return 0;
+    const amt = Math.abs(parseFloat(amount) || 0);
+    const qty = Math.abs(parseFloat(quantity) || 1);
+    if (qty === 0) return 0;
     const price = amt / qty;
     return isGas ? parseFloat(price.toFixed(3)) : parseFloat(price.toFixed(2));
   }
@@ -152,22 +160,26 @@ class CostcoReceiptConverter {
     return Math.abs(hash).toString(16);
   }
 
-  isAdjustmentItem(item, previousItems) {
-    if (!item.itemDescription01) return null;
-    const description = item.itemDescription01;
-    const slashPattern = /^\/\s*(\d{5,7})/.exec(description);
-    if (slashPattern) {
-      const referencedItemNumber = slashPattern[1];
-      for (let i = previousItems.length - 1; i >= 0; i--) {
-        if (previousItems[i].itemNumber === referencedItemNumber) {
-          const adjustmentType = item.amount < 0 ? 'instant_savings' : (description.toLowerCase().includes('crv') ? 'crv_tax' : 'surcharge');
-          return {
-            targetIndex: i,
-            adjustmentType: adjustmentType,
-            adjustmentAmount: Math.abs(item.amount || 0),
-            reason: description.replace(`/ ${referencedItemNumber}`, '').trim()
-          };
-        }
+  // Zero-allocation scan backward; handles 4 to 8 digit SKUs and both slash orientations
+  findAdjustment(items, currentIndex) {
+    const item = items[currentIndex];
+    if (!item || !item.itemDescription01) return null;
+
+    const description = item.itemDescription01.trim();
+    const slashPattern = /^[\/\\]\s*(\d+)/.exec(description);
+    if (!slashPattern) return null;
+
+    const referencedItemNumber = slashPattern[1];
+    for (let i = currentIndex - 1; i >= 0; i--) {
+      if (items[i] && items[i].itemNumber === referencedItemNumber) {
+        const isSavings = item.amount < 0 || description.toLowerCase().includes('saving') || description.toLowerCase().includes('discount');
+        const adjustmentType = isSavings ? 'instant_savings' : (description.toLowerCase().includes('crv') ? 'crv_tax' : 'surcharge');
+        return {
+          targetIndex: i,
+          adjustmentType: adjustmentType,
+          adjustmentAmount: Math.abs(item.amount || 0),
+          reason: description.replace(slashPattern[0], '').trim()
+        };
       }
     }
     return null;
@@ -175,6 +187,7 @@ class CostcoReceiptConverter {
 
   parseWarehouseReceipt(receipts) {
     const rows = [];
+    
     receipts.forEach((receipt) => {
       const items = receipt.itemArray || [];
       const taxes = typeof receipt.taxes === 'number' ? receipt.taxes : 0;
@@ -185,7 +198,6 @@ class CostcoReceiptConverter {
         .join(';');
 
       const warehouseInfo = this.formatWarehouseInfo(receipt.warehouseNumber, receipt.warehouseName);
-      
       const warehouseNameLower = (receipt.warehouseName || "").toLowerCase();
       const isGasReceipt = receipt.documentType === "Gas Station" || 
                            warehouseNameLower.includes("gas") || 
@@ -194,8 +206,10 @@ class CostcoReceiptConverter {
       const dateMeta = this.parseDateDetails(receipt.transactionDateTime || receipt.transactionDate);
       const processedRows = [];
 
-      items.forEach((item, itemIndex) => {
-        const adjustmentInfo = this.isAdjustmentItem(item, items.slice(0, itemIndex));
+      for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+        const item = items[itemIndex];
+        const adjustmentInfo = this.findAdjustment(items, itemIndex);
+
         if (adjustmentInfo) {
           if (!processedRows[adjustmentInfo.targetIndex]) {
             processedRows[adjustmentInfo.targetIndex] = { adjustments: [] };
@@ -203,7 +217,7 @@ class CostcoReceiptConverter {
             processedRows[adjustmentInfo.targetIndex].adjustments = [];
           }
           processedRows[adjustmentInfo.targetIndex].adjustments.push(adjustmentInfo);
-          return;
+          continue;
         }
 
         const itemName = item.itemDescription01 || "";
@@ -260,9 +274,8 @@ class CostcoReceiptConverter {
         };
 
         processedRows[itemIndex] = { row: row, adjustments: [] };
-      });
+      }
 
-      // Apply combined adjustments and finalize line totals
       processedRows.forEach((entry) => {
         if (!entry || !entry.row) return;
 
@@ -317,14 +330,14 @@ class CostcoReceiptConverter {
 }
 
 // ==========================================
-// PART 3: THE RUNNER (Safe Blob & DOM Cleanup)
+// PART 3: THE RUNNER (Metrics, DOM Cleanup, & Guards)
 // ==========================================
 async function downloadFullCsv() {
   const token = localStorage.getItem('idToken');
   const client = localStorage.getItem('clientID');
 
   if (!token || !client) {
-    alert("⚠️ Missing Costco Authentication.\n\nPlease log in to Costco and ensure you are on the Orders page:\nhttps://www.costco.com/OrderStatusCmd");
+    alert("⚠️ Missing Costco Authentication.\n\nPlease log in to Costco and make sure you are on the Orders page:\nhttps://www.costco.com/OrderStatusCmd");
     return;
   }
 
@@ -332,22 +345,60 @@ async function downloadFullCsv() {
   const defaultEnd = today.toLocaleDateString('en-US', { year: "numeric", month: "2-digit", day: "2-digit" });
   const defaultStart = '01/01/2023';
 
-  const startDateStr = prompt("Enter Start Date (MM/DD/YYYY):", defaultStart);
-  if (!startDateStr) return;
+  const startDateInput = prompt("Enter Start Date (MM/DD/YYYY):", defaultStart);
+  if (!startDateInput) return;
 
-  const endDateStr = prompt("Enter End Date (MM/DD/YYYY):", defaultEnd);
-  if (!endDateStr) return;
+  const endDateInput = prompt("Enter End Date (MM/DD/YYYY):", defaultEnd);
+  if (!endDateInput) return;
+
+  const startDateStr = startDateInput.trim();
+  const endDateStr = endDateInput.trim();
 
   console.log(`Fetching receipts from ${startDateStr} to ${endDateStr}...`);
   
   try {
     const rawReceipts = await listReceipts(startDateStr, endDateStr);
-    console.log(`Fetched ${rawReceipts.length} total receipts. Processing rows...`);
+    
+    if (rawReceipts.length === 0) {
+      alert(`No receipts found between ${startDateStr} and ${endDateStr}. CSV export cancelled.`);
+      return;
+    }
 
     const converter = new CostcoReceiptConverter();
-    const csvContent = converter.arrayToCSV(converter.parseWarehouseReceipt(rawReceipts));
+    const rows = converter.parseWarehouseReceipt(rawReceipts);
+    const csvContent = converter.arrayToCSV(rows);
 
-    // Prepend UTF-8 BOM so Excel opens special characters and symbols cleanly
+    // Compute metrics directly for immediate BI validation in DevTools
+    let totalGross = 0;
+    let totalSavings = 0;
+    let totalNet = 0;
+    let gasCount = 0;
+    let warehouseCount = 0;
+    let fuelGallons = 0;
+
+    rawReceipts.forEach(r => {
+      const isGas = r.documentType === "Gas Station" || (r.warehouseName || "").toLowerCase().includes("gas");
+      if (isGas) gasCount++; else warehouseCount++;
+    });
+
+    rows.forEach(r => {
+      totalGross += (r.line_total || 0);
+      totalSavings += (r.instant_savings || 0);
+      totalNet += (r['FX Total With Savings'] || 0);
+      if (r.receipt_type === 'gas_station') fuelGallons += (parseFloat(r.quantity) || 0);
+    });
+
+    console.table({
+      "Total Receipts": { Value: rawReceipts.length },
+      "Warehouse Visits": { Value: warehouseCount },
+      "Gas Station Visits": { Value: gasCount },
+      "Total Line Items": { Value: rows.length },
+      "Total Fuel Gallons": { Value: fuelGallons.toFixed(2) },
+      "Gross Line Total": { Value: `$${totalGross.toFixed(2)}` },
+      "Total Instant Savings": { Value: `-$${totalSavings.toFixed(2)}` },
+      "Net FX Total": { Value: `$${totalNet.toFixed(2)}` }
+    });
+
     const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = window.URL.createObjectURL(blob);
 
@@ -362,9 +413,9 @@ async function downloadFullCsv() {
     setTimeout(() => {
       document.body.removeChild(a);
       window.URL.revokeObjectURL(url);
-    }, 100);
+    }, 150);
 
-    console.log("Download complete and memory cleaned.");
+    console.log("Download initiated successfully.");
   } catch (err) {
     console.error("Export Error:", err);
     alert(`Export Failed: ${err.message || err}`);
